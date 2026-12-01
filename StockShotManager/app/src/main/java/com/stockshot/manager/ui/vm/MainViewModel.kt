@@ -222,8 +222,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val skipped = codes.size - updated
                 val label = if (buy) "买入价" else "卖出价"
-                val message = if (skipped == 0) "$date $label已更新 $updated 只"
-                    else "$date $label已更新 $updated 只，$skipped 只未获取到行情"
+                val message = if (skipped == 0) "$date ${label}已更新 $updated 只"
+                    else "$date ${label}已更新 $updated 只，$skipped 只未获取到行情"
                 _ui.update { it.copy(snackbar = message) }
             } catch (e: CancellationException) {
                 throw e
