@@ -6,6 +6,8 @@ import androidx.room.Room
 import com.stockshot.manager.data.entity.AppSetting
 import com.stockshot.manager.data.entity.Mark
 import com.stockshot.manager.data.entity.StockRecord
+import com.stockshot.manager.data.StockListEntry
+import com.stockshot.manager.data.filterMarkCategories
 import com.stockshot.manager.util.StorageUtils
 import java.io.File
 import java.util.UUID
@@ -163,6 +165,28 @@ class DatabaseCompatibilityTest {
         assertEquals(listOf(latest), repository.getLatestByDate(DATE))
         assertEquals(listOf(latest), repository.observeLatestByDate(DATE).first())
         assertEquals(listOf(otherDate, latest), repository.search("600000"))
+    }
+
+    @Test
+    fun dateRangeListRowsAreInclusiveLatestPerStockAndCarryTheirOwnStarStatus() = runBlocking {
+        val repository = StockRepository(openMemoryDatabase())
+        seed(repository, record(createdAt = 10, remarks = "旧截图"))
+        val latestOnStart = seed(repository, record(createdAt = 20, remarks = "列表显示"))
+        val otherStock = seed(repository, record(stockCode = "000001", createdAt = 5))
+        val latestOnEnd = seed(repository, record(date = OTHER_DATE, createdAt = 30))
+        seed(repository, record(date = "2026-09-03", createdAt = 40))
+        repository.setMarked("600000", DATE, true)
+        repository.setMarked("600000", OTHER_DATE, false)
+
+        val rows = repository.getLatestListEntriesBetween(DATE, OTHER_DATE)
+
+        assertEquals(listOf(latestOnEnd, otherStock, latestOnStart), rows.map { it.record })
+        assertEquals(listOf(false, false, true), rows.map { it.isMarked })
+        assertEquals(listOf(latestOnStart), rows.filterMarkCategories(includeMarked = true, includeUnmarked = false)
+            .map { it.record })
+        assertEquals(listOf(latestOnEnd, otherStock), rows.filterMarkCategories(includeMarked = false, includeUnmarked = true)
+            .map { it.record })
+        assertEquals(emptyList<StockListEntry>(), rows.filterMarkCategories(includeMarked = false, includeUnmarked = false))
     }
 
     @Test

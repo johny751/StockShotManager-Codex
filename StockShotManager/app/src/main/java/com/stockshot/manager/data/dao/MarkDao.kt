@@ -19,6 +19,9 @@ interface MarkDao {
     @Query("SELECT stock_code FROM marks WHERE date = :date AND is_marked = 1")
     suspend fun getMarkedCodes(date: String): List<String>
 
+    @Query("SELECT * FROM marks WHERE date >= :startDate AND date <= :endDate AND is_marked = 1")
+    suspend fun getMarkedInDateRange(startDate: String, endDate: String): List<Mark>
+
     @Query("SELECT stock_code FROM marks WHERE date = :date AND is_marked = 1")
     fun observeMarkedCodes(date: String): Flow<List<String>>
 

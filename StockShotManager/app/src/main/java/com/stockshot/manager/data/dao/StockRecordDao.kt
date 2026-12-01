@@ -65,6 +65,21 @@ interface StockRecordDao {
     )
     suspend fun getLatestByDate(date: String): List<StockRecord>
 
+    /** One latest capture per stock and date, for an inclusive date range. */
+    @Query(
+        """
+        SELECT * FROM stock_records t
+        WHERE t.date >= :startDate AND t.date <= :endDate
+          AND t.id = (
+            SELECT s.id FROM stock_records s
+            WHERE s.stock_code = t.stock_code AND s.date = t.date
+            ORDER BY s.created_at DESC, s.id DESC LIMIT 1
+          )
+        ORDER BY t.date DESC, t.stock_code ASC
+        """
+    )
+    suspend fun getLatestByDateRange(startDate: String, endDate: String): List<StockRecord>
+
     /** 某日某股票的全部截图记录（按代码升序 + 时间升序），用于全屏查看器同日切换 */
     @Query("SELECT * FROM stock_records WHERE date = :date ORDER BY stock_code ASC, created_at ASC")
     suspend fun getAllByDate(date: String): List<StockRecord>

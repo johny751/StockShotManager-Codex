@@ -1,6 +1,9 @@
 package com.stockshot.manager.ui.screen
 
+import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -8,6 +11,7 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -67,6 +71,7 @@ import com.stockshot.manager.data.SettingsStore
 import com.stockshot.manager.overlay.FeatureTestOverlay
 import com.stockshot.manager.util.PermissionUtils
 import com.stockshot.manager.data.entity.StockRecord
+import com.stockshot.manager.data.StockListEntry
 import com.stockshot.manager.ui.Routes
 import com.stockshot.manager.ui.SystemIntents
 import com.stockshot.manager.ui.nav.ViewerHolder
@@ -75,7 +80,11 @@ import com.stockshot.manager.ui.theme.ProfitFlat
 import com.stockshot.manager.ui.theme.ProfitUp
 import com.stockshot.manager.ui.vm.MainViewModel
 import com.stockshot.manager.util.ProfitCalc
+import com.stockshot.manager.util.SpreadsheetExportUtils
+import com.stockshot.manager.util.StorageUtils
+import java.time.LocalDate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,7 +102,26 @@ fun MainScreen(nav: NavHostController, vm: MainViewModel = viewModel()) {
     var launchDate by remember { mutableStateOf<String?>(null) }
     var remarksEdit by remember { mutableStateOf<RemarksEditTarget?>(null) }
     var highestPriceRequest by remember { mutableStateOf<HighestPriceRequest?>(null) }
+    var priceUpdateRequest by remember { mutableStateOf<PriceUpdateRequest?>(null) }
+    var exportOptions by remember { mutableStateOf<ExportOptions?>(null) }
+    var exportPreview by remember { mutableStateOf<ExportPreview?>(null) }
+    var exportLoading by remember { mutableStateOf(false) }
+    var exportError by remember { mutableStateOf<String?>(null) }
+    var pendingExportEntries by remember { mutableStateOf<List<StockListEntry>?>(null) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+
+    val spreadsheetPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(SpreadsheetExportUtils.MIME_TYPE)
+    ) { uri ->
+        val entries = pendingExportEntries
+        pendingExportEntries = null
+        if (uri != null && entries != null) {
+            scope.launch {
+                val saved = vm.exportSpreadsheet(uri, entries)
+                snackbarHost.showSnackbar(if (saved) "Excel 表格已导出" else "导出失败，请检查保存位置后重试")
+            }
+        }
+    }
 
     // 返回主界面时刷新
     LaunchedEffect(Unit) { vm.refresh() }
@@ -149,11 +177,21 @@ fun MainScreen(nav: NavHostController, vm: MainViewModel = viewModel()) {
                             })
                             DropdownMenuItem(enabled = !state.loading, text = { Text("更新买入价") }, onClick = {
                                 menuOpen = false
-                                vm.updateBuyFromQuotes()
+                                priceUpdateRequest = PriceUpdateRequest(isBuy = true, date = StorageUtils.today())
                             })
                             DropdownMenuItem(enabled = !state.loading, text = { Text("更新卖出价") }, onClick = {
                                 menuOpen = false
-                                vm.updateSellFromQuotes()
+                                priceUpdateRequest = PriceUpdateRequest(isBuy = false, date = StorageUtils.today())
+                            })
+                            DropdownMenuItem(enabled = !state.loading, text = { Text("导出列表数据") }, onClick = {
+                                menuOpen = false
+                                val today = StorageUtils.today()
+                                exportOptions = ExportOptions(
+                                    startDate = state.availableDates.lastOrNull() ?: today,
+                                    endDate = state.availableDates.firstOrNull() ?: today,
+                                )
+                                exportPreview = null
+                                exportError = null
                             })
                             DropdownMenuItem(enabled = !state.loading, text = { Text("更新最高价") }, onClick = {
                                 menuOpen = false
@@ -360,6 +398,78 @@ fun MainScreen(nav: NavHostController, vm: MainViewModel = viewModel()) {
         )
     }
 
+    priceUpdateRequest?.let { request ->
+        PriceUpdateDialog(
+            isBuy = request.isBuy,
+            initialDate = request.date,
+            onDismiss = { priceUpdateRequest = null },
+            onConfirm = { date, includeMarked, includeUnmarked ->
+                if (request.isBuy) vm.updateBuyFromQuotes(date, includeMarked, includeUnmarked)
+                else vm.updateSellFromQuotes(date, includeMarked, includeUnmarked)
+                priceUpdateRequest = null
+            },
+        )
+    }
+
+    exportOptions?.let { options ->
+        ExportOptionsDialog(
+            options = options,
+            error = exportError,
+            onOptionsChange = { exportOptions = it; exportError = null },
+            onDismiss = { exportOptions = null },
+            onPreview = { request ->
+                exportOptions = null
+                exportError = null
+                exportLoading = true
+                scope.launch {
+                    try {
+                        val entries = vm.getSpreadsheetPreview(
+                            request.startDate,
+                            request.endDate,
+                            request.includeMarked,
+                            request.includeUnmarked,
+                        )
+                        exportPreview = ExportPreview(request, entries)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        exportError = e.localizedMessage ?: "读取数据失败，请重试"
+                        exportOptions = request
+                    } finally {
+                        exportLoading = false
+                    }
+                }
+            },
+        )
+    }
+
+    if (exportLoading) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("正在生成预览") },
+            text = { Text("正在按日期和加星条件读取列表数据…") },
+            confirmButton = {},
+        )
+    }
+
+    exportPreview?.let { preview ->
+        ExportPreviewDialog(
+            preview = preview,
+            onEditFilters = {
+                exportOptions = preview.options
+                exportPreview = null
+            },
+            onExport = {
+                pendingExportEntries = preview.entries
+                exportPreview = null
+                spreadsheetPicker.launch(
+                    "StockShotManager-列表数据-${preview.options.startDate}-${preview.options.endDate}.xlsx"
+                )
+            },
+            onDismiss = { exportPreview = null },
+        )
+    }
+
     highestPriceRequest?.let { request ->
         HighestPriceDialog(
             date = request.date,
@@ -413,7 +523,202 @@ fun MainScreen(nav: NavHostController, vm: MainViewModel = viewModel()) {
 }
 
 private data class PriceEdit(val code: String, val isBuy: Boolean, val current: Double)
+private data class PriceUpdateRequest(val isBuy: Boolean, val date: String)
+private data class ExportOptions(
+    val startDate: String,
+    val endDate: String,
+    val includeMarked: Boolean = true,
+    val includeUnmarked: Boolean = true,
+)
+private data class ExportPreview(val options: ExportOptions, val entries: List<StockListEntry>)
 private data class HighestPriceRequest(val date: String, val codes: List<String>)
+
+@Composable
+private fun PriceUpdateDialog(
+    isBuy: Boolean,
+    initialDate: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String, Boolean, Boolean) -> Unit,
+) {
+    val context = LocalContext.current
+    var date by remember(initialDate) { mutableStateOf(initialDate) }
+    var includeMarked by remember { mutableStateOf(true) }
+    var includeUnmarked by remember { mutableStateOf(true) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isBuy) "更新买入价" else "更新卖出价") },
+        text = {
+            Column {
+                DateChoiceRow("目标日期", date) {
+                    showCalendarDatePicker(context, date) { date = it }
+                }
+                LaunchCheckRow("更新加星股票", includeMarked) { includeMarked = it }
+                LaunchCheckRow("更新未加星股票", includeUnmarked) { includeUnmarked = it }
+                Text(
+                    if (isBuy) "买入价取所选行情源的开盘价；卖出价和获利率按每条截图重新计算。"
+                    else "卖出价取所选行情源的最新价；获利率按每条截图自己的买入价重新计算。",
+                    modifier = Modifier.padding(top = 8.dp),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "只更新目标日期中符合加星筛选的股票；同一股票该日期的全部截图会同步更新。",
+                    modifier = Modifier.padding(top = 4.dp),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = includeMarked || includeUnmarked,
+                onClick = { onConfirm(date, includeMarked, includeUnmarked) },
+            ) { Text("开始更新") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun ExportOptionsDialog(
+    options: ExportOptions,
+    error: String?,
+    onOptionsChange: (ExportOptions) -> Unit,
+    onPreview: (ExportOptions) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val validRange = runCatching {
+        !LocalDate.parse(options.startDate).isAfter(LocalDate.parse(options.endDate))
+    }.getOrDefault(false)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导出列表数据") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                DateChoiceRow("开始日期", options.startDate) {
+                    showCalendarDatePicker(context, options.startDate) {
+                        onOptionsChange(options.copy(startDate = it))
+                    }
+                }
+                DateChoiceRow("结束日期", options.endDate) {
+                    showCalendarDatePicker(context, options.endDate) {
+                        onOptionsChange(options.copy(endDate = it))
+                    }
+                }
+                LaunchCheckRow("包含加星股票", options.includeMarked) {
+                    onOptionsChange(options.copy(includeMarked = it))
+                }
+                LaunchCheckRow("包含未加星股票", options.includeUnmarked) {
+                    onOptionsChange(options.copy(includeUnmarked = it))
+                }
+                Text(
+                    "按起止日期（含当天）筛选，每只股票每天导出列表显示的最新一条记录。预览后可保存为 Excel 表格，包含价格、获利、备注和加星状态，不包含截图图片。",
+                    modifier = Modifier.padding(top = 6.dp),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!validRange) {
+                    Text("开始日期不能晚于结束日期。", color = MaterialTheme.colorScheme.error)
+                }
+                if (!options.includeMarked && !options.includeUnmarked) {
+                    Text("请至少选择一种股票状态。", color = MaterialTheme.colorScheme.error)
+                }
+                if (error != null) {
+                    Text(error, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = validRange && (options.includeMarked || options.includeUnmarked),
+                onClick = { onPreview(options) },
+            ) { Text("预览") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun ExportPreviewDialog(
+    preview: ExportPreview,
+    onEditFilters: () -> Unit,
+    onExport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val shown = preview.entries.take(100)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导出预览") },
+        text = {
+            Column {
+                Text(
+                    "${preview.options.startDate} 至 ${preview.options.endDate} · 共 ${preview.entries.size} 条 · " +
+                        when {
+                            preview.options.includeMarked && preview.options.includeUnmarked -> "加星和未加星"
+                            preview.options.includeMarked -> "仅加星"
+                            else -> "仅未加星"
+                        },
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (preview.entries.isEmpty()) {
+                    Text("没有符合条件的数据。请返回调整日期或加星筛选。", modifier = Modifier.padding(top = 12.dp))
+                } else {
+                    if (preview.entries.size > shown.size) {
+                        Text("以下显示前 ${shown.size} 条，确认导出时会包含全部 ${preview.entries.size} 条。", fontSize = 12.sp)
+                    }
+                    LazyColumn(Modifier.heightIn(max = 360.dp).padding(top = 8.dp)) {
+                        items(shown, key = { "${it.record.date}|${it.record.stockCode}" }) { entry ->
+                            Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                Text(
+                                    "${entry.record.date}  ${entry.record.stockCode}  ${entry.record.stockName.orEmpty()}  ${if (entry.isMarked) "★" else "☆"}",
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                )
+                                Text(
+                                    "买入 ${fmt(entry.record.buyPrice)} · 卖出 ${fmt(entry.record.sellPrice)} · 获利 ${fmt(entry.record.profitRate)}%",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (entry.record.remarks.isNotEmpty()) {
+                                    Text(entry.record.remarks, maxLines = 2, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = preview.entries.isNotEmpty(), onClick = onExport) { Text("导出 Excel") }
+        },
+        dismissButton = { TextButton(onClick = onEditFilters) { Text("修改筛选") } },
+    )
+}
+
+@Composable
+private fun DateChoiceRow(label: String, date: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label)
+        TextButton(onClick = onClick) { Text(date) }
+    }
+}
+
+private fun showCalendarDatePicker(context: Context, selected: String, onDateSelected: (String) -> Unit) {
+    val date = runCatching { LocalDate.parse(selected) }.getOrDefault(LocalDate.now())
+    android.app.DatePickerDialog(
+        context,
+        { _, year, month, day -> onDateSelected(LocalDate.of(year, month + 1, day).toString()) },
+        date.year,
+        date.monthValue - 1,
+        date.dayOfMonth,
+    ).show()
+}
 
 @Composable
 private fun HeaderRow(columns: StockTableColumns, scroll: StockTableScrollState) {

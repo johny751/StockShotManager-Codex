@@ -23,6 +23,9 @@ class StockRepository internal constructor(private val db: AppDatabase) {
 
     suspend fun getLatestByDate(date: String): List<StockRecord> = recordDao.getLatestByDate(date)
 
+    suspend fun getLatestByDateRange(startDate: String, endDate: String): List<StockRecord> =
+        recordDao.getLatestByDateRange(startDate, endDate)
+
     suspend fun getByStockCode(code: String): List<StockRecord> = recordDao.getByStockCode(code)
 
     suspend fun getById(id: Long): StockRecord? = recordDao.getById(id)
@@ -56,6 +59,19 @@ class StockRepository internal constructor(private val db: AppDatabase) {
 
     fun observeMarkedCodes(date: String): Flow<List<String>> = markDao.observeMarkedCodes(date)
     suspend fun getMarkedCodes(date: String): List<String> = markDao.getMarkedCodes(date)
+
+    suspend fun getLatestListEntries(date: String): List<StockListEntry> {
+        val records = recordDao.getLatestByDate(date)
+        val markedCodes = markDao.getMarkedCodes(date).toSet()
+        return records.map { StockListEntry(it, it.stockCode in markedCodes) }
+    }
+
+    suspend fun getLatestListEntriesBetween(startDate: String, endDate: String): List<StockListEntry> {
+        val records = recordDao.getLatestByDateRange(startDate, endDate)
+        val markedKeys = markDao.getMarkedInDateRange(startDate, endDate)
+            .mapTo(mutableSetOf()) { it.stockCode to it.date }
+        return records.map { StockListEntry(it, (it.stockCode to it.date) in markedKeys) }
+    }
 
     suspend fun getAllMarks(): List<Mark> = markDao.getAll()
     suspend fun clearAllMarks() = markDao.deleteAll()

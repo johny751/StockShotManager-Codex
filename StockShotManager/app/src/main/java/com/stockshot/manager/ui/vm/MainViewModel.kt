@@ -1,11 +1,14 @@
 package com.stockshot.manager.ui.vm
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.stockshot.manager.StockShotApp
 import com.stockshot.manager.data.StockRepository
 import com.stockshot.manager.data.SettingsStore
+import com.stockshot.manager.data.StockListEntry
+import com.stockshot.manager.data.filterMarkCategories
 import com.stockshot.manager.data.entity.StockRecord
 import com.stockshot.manager.net.HistoricalHighResult
 import com.stockshot.manager.net.HistoricalPriceFetcher
@@ -13,11 +16,14 @@ import com.stockshot.manager.net.HistoricalPriceWindow
 import com.stockshot.manager.net.StockQuoteSourceFactory
 import com.stockshot.manager.util.AppLogger
 import com.stockshot.manager.util.ProfitCalc
+import com.stockshot.manager.util.SpreadsheetExportUtils
 import com.stockshot.manager.util.StorageUtils
 import java.io.File
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -154,20 +160,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- 批量从行情源更新买入/卖出价 ----
-    fun updateBuyFromQuotes() = updateFromQuotes(buy = true)
-    fun updateSellFromQuotes() = updateFromQuotes(buy = false)
+    fun updateBuyFromQuotes(date: String, includeMarked: Boolean, includeUnmarked: Boolean) =
+        updateFromQuotes(
+            buy = true,
+            date = date,
+            includeMarked = includeMarked,
+            includeUnmarked = includeUnmarked,
+        )
 
-    private fun updateFromQuotes(buy: Boolean) {
+    fun updateSellFromQuotes(date: String, includeMarked: Boolean, includeUnmarked: Boolean) =
+        updateFromQuotes(
+            buy = false,
+            date = date,
+            includeMarked = includeMarked,
+            includeUnmarked = includeUnmarked,
+        )
+
+    private fun updateFromQuotes(
+        buy: Boolean,
+        date: String,
+        includeMarked: Boolean,
+        includeUnmarked: Boolean,
+    ) {
         if (_ui.value.loading) return
-        val date = _ui.value.date
-        val codes = _ui.value.records.map { it.stockCode }.distinct()
-        if (codes.isEmpty()) {
-            _ui.value = _ui.value.copy(snackbar = "当前列表为空")
+        if (!includeMarked && !includeUnmarked) {
+            _ui.update { it.copy(snackbar = "请至少选择加星或未加星股票") }
             return
         }
         _ui.value = _ui.value.copy(loading = true)
         viewModelScope.launch {
             try {
+                val entries = repo.getLatestListEntries(date)
+                if (entries.isEmpty()) {
+                    _ui.update { it.copy(snackbar = "$date 没有股票列表数据") }
+                    return@launch
+                }
+                val codes = entries.filterMarkCategories(includeMarked, includeUnmarked)
+                    .map { it.record.stockCode }.distinct()
+                if (codes.isEmpty()) {
+                    _ui.update { it.copy(snackbar = "$date 没有符合加星筛选的股票") }
+                    return@launch
+                }
                 val type = settings.get(
                     SettingsStore.KEY_QUOTE_SOURCE_TYPE,
                     SettingsStore.DEFAULT_QUOTE_SOURCE_TYPE,
@@ -176,16 +209,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val source = StockQuoteSourceFactory.create(type, ip)
                 val quotes = source.fetchQuotes(getApplication(), codes)
                 if (quotes.isEmpty()) {
-                    _ui.update { it.copy(snackbar = "行情获取失败，请检查网络") }
+                    _ui.update { it.copy(snackbar = "$date 行情获取失败，请检查网络") }
                     return@launch
                 }
+                var updated = 0
                 for (code in codes) {
                     val q = quotes[code] ?: continue
                     if (buy) repo.updateBuyPrice(code, date, q.open)
                     else repo.updateSellPrice(code, date, q.current)
                     if (q.name.isNotBlank()) repo.updateName(code, q.name)
+                    updated++
                 }
-                _ui.update { it.copy(snackbar = if (buy) "买入价已更新" else "卖出价已更新") }
+                val skipped = codes.size - updated
+                val label = if (buy) "买入价" else "卖出价"
+                val message = if (skipped == 0) "$date $label已更新 $updated 只"
+                    else "$date $label已更新 $updated 只，$skipped 只未获取到行情"
+                _ui.update { it.copy(snackbar = message) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -196,6 +235,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    suspend fun getSpreadsheetPreview(
+        startDate: String,
+        endDate: String,
+        includeMarked: Boolean,
+        includeUnmarked: Boolean,
+    ): List<StockListEntry> {
+        require(includeMarked || includeUnmarked) { "请至少选择加星或未加星股票" }
+        val start = LocalDate.parse(startDate)
+        val end = LocalDate.parse(endDate)
+        require(!start.isAfter(end)) { "开始日期不能晚于结束日期" }
+        return repo.getLatestListEntriesBetween(startDate, endDate)
+            .filterMarkCategories(includeMarked, includeUnmarked)
+    }
+
+    suspend fun exportSpreadsheet(uri: Uri, entries: List<StockListEntry>): Boolean =
+        withContext(Dispatchers.IO) {
+            SpreadsheetExportUtils.writeXlsxToUri(getApplication(), uri, entries)
+        }
 
     /** The dialog supplies a snapshot so date switches and filters cannot retarget this update. */
     fun updateHighestPrices(date: String, codes: List<String>, days: Int) {
